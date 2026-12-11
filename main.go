@@ -70,8 +70,15 @@ import (
 )
 
 const (
-	sessionServicesDir = "/usr/share/dbus-1/services"
-	systemServicesDir  = "/usr/share/dbus-1/system-services"
+	sessionServicesDir  = "/usr/share/dbus-1/services"
+	systemServicesDir   = "/usr/share/dbus-1/system-services"
+
+	// flatpak system-wide exports: the flatpak apps' D-Bus-activatable
+	// services live here — the ADR-010 coverage must include them or those
+	// activations go unsupervised. Per-user exports
+	// (~/.local/share/flatpak/exports/…) stay out: the auditor runs as root
+	// at boot, before any user exists.
+	flatpakSessionServicesDir = "/var/lib/flatpak/exports/share/dbus-1/services"
 
 	// FeralOS override staging dirs (packaged files): consulted ONLY for the
 	// override-aware unit-existence check — an override aliases the bus name
@@ -221,6 +228,10 @@ func main() {
 // exit code (0 covered, 1 gap).
 func auditActivationTargets(rep *reporter) int {
 	session := scanTargets(scopeSession, sessionServicesDir, rep)
+	// the flatpak exports dir may not exist on base installs — skip silently
+	if _, err := os.Stat(flatpakSessionServicesDir); err == nil {
+		session = append(session, scanTargets(scopeSession, flatpakSessionServicesDir, rep)...)
+	}
 	system := scanTargets(scopeSystem, systemServicesDir, rep)
 
 	rep.line("")
