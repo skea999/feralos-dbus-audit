@@ -58,6 +58,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -173,26 +174,40 @@ type dbusService struct {
 }
 
 // reporter writes each line to stdout and, when --log-file is set, to the
-// log file (boot mode).
+// log file (boot mode). quiet = the --list mode: the SKIP/TRAP annotations
+// stay out of the machine-consumable output.
 type reporter struct {
-	file io.Writer
+	file  io.Writer
+	quiet bool
 }
 
 func (r *reporter) line(format string, a ...any) {
 	msg := fmt.Sprintf(format, a...)
-	fmt.Println(msg)
+	if !r.quiet {
+		fmt.Println(msg)
+	}
 	if r.file != nil {
 		fmt.Fprintln(r.file, msg)
 	}
 }
 
+// repQuiet = the reporter for the read-only --list mode.
+var repQuiet = &reporter{quiet: true}
+
 func main() {
 	logFile := flag.String("log-file", "", "also write the report to this file (boot mode)")
 	userName := flag.String("user", "", "session user for the report (default: $USER; units are system-wide, this only annotates the report and the runtime override check)")
 	noFail := flag.Bool("no-fail", false, "report only: always exit 0 (installer mode) — without it a missing supervision package exits 1")
+	listMode := flag.Bool("list", false, "list the COVERED activation targets (bus, scope, unit, logfile) and exit 0 — read-only, no install side effects; consumed by dbusprobe")
+	listJSON := flag.Bool("json", false, "with --list: emit the target list as JSON")
 	flag.Parse()
 
 	shell.SetCaller("dbus-audit")
+
+	if *listMode {
+		os.Exit(runList(*listJSON))
+	}
+
 	fmt.Println("=== FeralOS — D-Bus supervision audit (ADR-010) ===")
 
 	var file io.Writer
@@ -228,6 +243,88 @@ func main() {
 		_ = logF.Close()
 	}
 	os.Exit(exitCode)
+}
+
+// probeTarget = one COVERED activation target in the --list output (the
+// contract dbusprobe consumes): the bus name, the scope, the resolved unit
+// path and the unit's logfile template (the dinit $USER substitution is the
+// CONSUMER's job — the probe knows the session user).
+type probeTarget struct {
+	Name    string `json:"name"`
+	Scope   string `json:"scope"`
+	Unit    string `json:"unit"`
+	Logfile string `json:"logfile"`
+}
+
+// runList implements the --list mode: scan both activation inventories
+// (the same paths the audit scans), keep ONLY the covered targets (the
+// probe tests what is supposed to work — the gaps stay the audit's own
+// fail-loud path), print the human table or the JSON. Read-only: NO
+// ensurePackage, NO install side effects.
+func runList(asJSON bool) int {
+	session := scanTargets(scopeSession, sessionServicesDir, repQuiet)
+	session = append(session, scanTargets(scopeSession, flatpakSessionServicesDir, repQuiet)...)
+	for _, dir := range nixSessionServiceDirs() {
+		session = append(session, scanTargets(scopeSession, dir, repQuiet)...)
+	}
+	system := scanTargets(scopeSystem, systemServicesDir, repQuiet)
+
+	targets := listTargets(session, system)
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		if err := enc.Encode(targets); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] json encode: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	for _, t := range targets {
+		fmt.Printf("%-12s %-45s unit=%s log=%s\n", t.Scope, t.Name, t.Unit, t.Logfile)
+	}
+	fmt.Printf("\n%d covered activation targets\n", len(targets))
+	return 0
+}
+
+// listTargets maps the scanned targets down to the covered probeTargets:
+// the unit must EXIST (the covered set), the logfile comes from the unit
+// file ("" when the unit carries none).
+func listTargets(session, system []dbusService) []probeTarget {
+	out := make([]probeTarget, 0, len(session)+len(system))
+	for _, t := range session {
+		if !unitExists(&t) {
+			continue
+		}
+		out = append(out, probeTarget{Name: t.name, Scope: "session", Unit: firstUnitPath(&t), Logfile: unitLogfile(firstUnitPath(&t))})
+	}
+	for _, t := range system {
+		if !unitExists(&t) {
+			continue
+		}
+		out = append(out, probeTarget{Name: t.name, Scope: "system", Unit: firstUnitPath(&t), Logfile: unitLogfile(firstUnitPath(&t))})
+	}
+	return out
+}
+
+// unitLogfile extracts the `logfile = ...` template from a dinit unit file
+// ("" when absent). The $USER substitution stays RAW — the consumer knows
+// the session user.
+func unitLogfile(unitPath string) string {
+	if unitPath == "" {
+		return ""
+	}
+	b, err := os.ReadFile(unitPath)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "logfile") {
+			if i := strings.Index(line, "="); i >= 0 {
+				return strings.TrimSpace(line[i+1:])
+			}
+		}
+	}
+	return ""
 }
 
 // auditActivationTargets scans both activation inventories and returns the

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -318,5 +319,37 @@ func TestCompanionCollisionLines(t *testing.T) {
 	// the same target scanned twice (dedup upstream) is not a collision
 	if got := companionCollisionLines([]dbusService{a, a}); len(got) != 0 {
 		t.Errorf("duplicate scan must not collide, got %v", got)
+	}
+}
+
+func TestUnitLogfile(t *testing.T) {
+	dir := t.TempDir()
+	withLog := filepath.Join(dir, "with.user")
+	if err := os.WriteFile(withLog, []byte("type = process\ncommand = /usr/bin/x\nlogfile = /var/log/dinit/$USER/org.example.App.log\ndepends-on = dbus.user\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := unitLogfile(withLog); got != "/var/log/dinit/$USER/org.example.App.log" {
+		t.Errorf("unitLogfile = %q", got)
+	}
+	withoutLog := filepath.Join(dir, "without")
+	if err := os.WriteFile(withoutLog, []byte("type = process\ncommand = /usr/bin/y\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := unitLogfile(withoutLog); got != "" {
+		t.Errorf("unitLogfile(no logfile) = %q, want empty", got)
+	}
+	if got := unitLogfile(filepath.Join(dir, "missing")); got != "" {
+		t.Errorf("unitLogfile(missing) = %q, want empty", got)
+	}
+}
+
+func TestProbeTargetJSON(t *testing.T) {
+	targets := []probeTarget{{Name: "org.example.App", Scope: "session", Unit: "/etc/dinit.d/user/org.example.App.user", Logfile: "/var/log/dinit/$USER/org.example.App.log"}}
+	b, err := json.Marshal(targets)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"scope":"session"`) || !strings.Contains(string(b), `"name":"org.example.App"`) {
+		t.Errorf("json = %s", b)
 	}
 }
