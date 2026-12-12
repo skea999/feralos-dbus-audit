@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -199,5 +200,88 @@ func TestScopeSuffix(t *testing.T) {
 	system := dbusService{scope: scopeSystem}
 	if unitSuffix(&system) != "" {
 		t.Error("system unit suffix should be empty")
+	}
+}
+
+func TestFlatpakAppID(t *testing.T) {
+	cases := map[string]string{
+		// the real exported Exec shapes (flathub, 2026-12)
+		"/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/snapshot org.gnome.Snapshot --gapplication-service": "org.gnome.Snapshot",
+		"/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/key-rack app.drey.KeyRack --gapplication-service":   "app.drey.KeyRack",
+		"/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/libexec/epiphany-search-provider org.gnome.Epiphany":    "org.gnome.Epiphany",
+		// the exports bin launcher shape
+		"/var/lib/flatpak/exports/bin/org.example.App --foo": "org.example.App",
+		// non-flatpak shapes: no derivation
+		"/usr/libexec/dconf-service":              "",
+		"/usr/libexec/dinit/dbus-activate x -- y": "",
+		// flatpak run without a dotted first argument: no derivation
+		"/usr/bin/flatpak run --command=/app/bin/tool": "",
+	}
+	for exec, want := range cases {
+		if got := flatpakAppID(exec); got != want {
+			t.Errorf("flatpakAppID(%q) = %q, want %q", exec, got, want)
+		}
+	}
+}
+
+func TestFlatpakCompanionBase(t *testing.T) {
+	cases := map[string]string{
+		"org.gnome.Snapshot":         "org-gnome-snapshot",
+		"com.github.tchx84.Flatseal": "com-github-tchx84-flatseal",
+		"app.drey.KeyRack":           "app-drey-keyrack",
+		"org.gnome.Epiphany":         "org-gnome-epiphany",
+		"Org.Example.App":            "org-example-app", // CamelCase app portion normalizes
+		"org.example_site.Foo":       "org-example-site-foo",
+		"org._7_zip.Archiver":        "org-7-zip-archiver", // digit-start workaround → apk-legal leading digit
+	}
+	for in, want := range cases {
+		if got := flatpakCompanionBase(in); got != want {
+			t.Errorf("flatpakCompanionBase(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCandidateNamesFlatpakFirst(t *testing.T) {
+	// The flatpak-sourced target derives the companion from the app ID and
+	// must NOT carry the who-owns candidate (owner of /usr/bin/flatpak) —
+	// on a dev host without apk, packageOwner returns "" either way, so the
+	// assertion is about the FIRST candidate being the derived companion.
+	tgt := dbusService{
+		scope:    scopeSession,
+		name:     "org.gnome.Snapshot",
+		exec:     "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/snapshot org.gnome.Snapshot --gapplication-service",
+		execPath: "/usr/bin/flatpak",
+	}
+	got := candidateNames(&tgt)
+	if len(got) == 0 || got[0] != "org-gnome-snapshot-flatpak-user-dinit" {
+		t.Errorf("candidateNames(flatpak) = %v, first must be the derived companion", got)
+	}
+	for _, c := range got {
+		if c == "flatpak-user-dinit" {
+			t.Errorf("candidateNames(flatpak) = %v: the launcher owner must not be a candidate", got)
+		}
+	}
+	// apk-sourced targets keep the R1b order untouched (no flatpak derivation).
+	plain := dbusService{scope: scopeSession, name: "org.example.Daemon", exec: "/usr/bin/example-daemon"}
+	if got := candidateNames(&plain); len(got) == 0 || got[len(got)-1] != "org.example.Daemon-user-dinit" {
+		t.Errorf("candidateNames(apk) = %v", got)
+	}
+}
+
+func TestCompanionCollisionLines(t *testing.T) {
+	a := dbusService{scope: scopeSession, name: "org.example_site.Foo", exec: "/usr/bin/flatpak run --command=/app/bin/a org.example_site.Foo"}
+	b := dbusService{scope: scopeSession, name: "org.example-site.Foo", exec: "/usr/bin/flatpak run --command=/app/bin/b org.example-site.Foo"}
+	got := companionCollisionLines([]dbusService{a, b})
+	if len(got) != 1 || !strings.Contains(got[0], "companion name collision") {
+		t.Fatalf("expected a collision line for '_'/'-' equivalence, got %v", got)
+	}
+	// distinct IDs never collide
+	c := dbusService{scope: scopeSession, name: "org.example.Bar", exec: "/usr/bin/flatpak run --command=/app/bin/c org.example.Bar"}
+	if got := companionCollisionLines([]dbusService{a, c}); len(got) != 0 {
+		t.Errorf("distinct IDs must not collide, got %v", got)
+	}
+	// the same target scanned twice (dedup upstream) is not a collision
+	if got := companionCollisionLines([]dbusService{a, a}); len(got) != 0 {
+		t.Errorf("duplicate scan must not collide, got %v", got)
 	}
 }

@@ -70,8 +70,8 @@ import (
 )
 
 const (
-	sessionServicesDir  = "/usr/share/dbus-1/services"
-	systemServicesDir   = "/usr/share/dbus-1/system-services"
+	sessionServicesDir = "/usr/share/dbus-1/services"
+	systemServicesDir  = "/usr/share/dbus-1/system-services"
 
 	// flatpak system-wide exports: the flatpak apps' D-Bus-activatable
 	// services live here — the ADR-010 coverage must include them or those
@@ -233,6 +233,13 @@ func auditActivationTargets(rep *reporter) int {
 		session = append(session, scanTargets(scopeSession, flatpakSessionServicesDir, rep)...)
 	}
 	system := scanTargets(scopeSystem, systemServicesDir, rep)
+
+	// The derived flatpak companion names must be unambiguous — fail loud
+	// before any resolution when two distinct app IDs normalize to the same
+	// package name (theoretical: case-only IDs or '_'/'-' element
+	// equivalence). One companion package can never carry both apps' units.
+	reportCompanionCollisions(rep, session)
+	reportCompanionCollisions(rep, system)
 
 	rep.line("")
 	if len(session) == 0 && len(system) == 0 {
@@ -435,6 +442,90 @@ func binFromExec(exec string) string {
 	return filepath.Base(p)
 }
 
+// flatpakAppID extracts the flatpak application ID from an Exec= when the
+// activation target is flatpak-sourced, or "" otherwise. Two Exec shapes
+// occur in flatpak exports: "/usr/bin/flatpak run --branch=… --arch=…
+// --command=<bin> <app-id> [app args…]" (the option values ride inline on
+// `=` — the exports never use space-separated option values) and the
+// exports bin launcher "/var/lib/flatpak/exports/bin/<app-id> [args…]"
+// (app ID = last path element). The derived ID must carry at least one dot
+// (app IDs are reversed-DNS, ≥2 elements) — that is the guard that keeps a
+// stray non-ID first argument from being mistaken for one.
+func flatpakAppID(exec string) string {
+	fields := strings.Fields(exec)
+	if len(fields) == 0 {
+		return ""
+	}
+	if filepath.Base(fields[0]) == "flatpak" {
+		// "flatpak run …" carries the app ID after the subcommand; option
+		// values ride inline on `=` so any dash-prefixed token is skippable.
+		start := 1
+		if fields[1] == "run" {
+			start = 2
+		}
+		for i := start; i < len(fields); i++ {
+			if strings.HasPrefix(fields[i], "-") {
+				continue
+			}
+			f := strings.Trim(fields[i], `"'`)
+			if strings.Contains(f, ".") {
+				return f
+			}
+			return ""
+		}
+		return ""
+	}
+	if strings.HasPrefix(fields[0], "/var/lib/flatpak/") {
+		f := strings.Trim(filepath.Base(fields[0]), `"'`)
+		if strings.Contains(f, ".") {
+			return f
+		}
+	}
+	return ""
+}
+
+// flatpakCompanionBase maps a flatpak application ID to the feralos aports
+// companion package BASE name: the FULL reversed-DNS name normalized for
+// apk (lowercase, '.'→'-', '_'→'-', leading non-alnum stripped per element
+// — the digit-start workaround org._7_zip lands on a leading digit, which
+// apk allows). abuild verify_pkgname allows [a-zA-Z0-9._+-] and forbids
+// '_' and a leading non-alnum. The full DNS form keeps the mapping
+// mechanical and collision-free by construction (the reverse-DNS domain is
+// globally unique) — no last-label heuristics, which a generic last element
+// (io.github.user.App → "app") would break. Residual theoretical collisions
+// (case-only IDs, '_'/'-' element equivalence) are detected by
+// reportCompanionCollisions and fail loud.
+func flatpakCompanionBase(appID string) string {
+	parts := strings.Split(appID, ".")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.Map(func(r rune) rune {
+			switch {
+			case r == '_':
+				return '-'
+			case r >= 'A' && r <= 'Z':
+				return r + ('a' - 'A')
+			}
+			return r
+		}, p)
+		p = strings.TrimLeft(p, "-")
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "-")
+}
+
+// flatpakCompanionPkg returns the full companion package name for a flatpak
+// application ID: <normalized-dns>-flatpak-user-dinit (session scope) — the
+// owner-chosen convention: the "-flatpak-" infix marks the source in the
+// name itself, never colliding with an apk-side companion (the
+// dconf-user-dinit precedent) or with any apk package of the same app.
+// System scope has no flatpak inventory today; the infix applies regardless.
+func flatpakCompanionPkg(appID string, scope dbusScope) string {
+	return flatpakCompanionBase(appID) + "-flatpak" + scope.suffix()
+}
+
 // isPlaceholderExec — upstream systemd-only trap files (e.g. avahi's
 // historical Exec=/bin/false): no real daemon to supervise.
 func isPlaceholderExec(exec string) bool {
@@ -555,16 +646,59 @@ func unitExists(t *dbusService) bool {
 
 // candidateNames lists the supervision-package candidates for a target in
 // resolution order (R1b: the daemon's apk package first, then the bus name
-// which resolves provides= aliases).
+// which resolves provides= aliases). Flatpak-sourced targets (the Exec
+// carries the flatpak app ID) derive the companion name from the app ID
+// FIRST and skip the who-owns candidate: their Exec binary is
+// /usr/bin/flatpak (the launcher), whose owner package can never carry the
+// supervision unit — resolving to "flatpak-user-dinit" would apk-add a
+// package that ships no such unit and mask the real candidate (the v0.1.3
+// GAP lines "installed flatpak-user-dinit but unit still missing" were
+// exactly that).
 func candidateNames(t *dbusService) []string {
 	var cands []string
-	if owner := packageOwner(t.execPath); owner != "" {
+	if app := flatpakAppID(t.exec); app != "" {
+		cands = append(cands, flatpakCompanionPkg(app, t.scope))
+	} else if owner := packageOwner(t.execPath); owner != "" {
 		cands = append(cands, owner+t.scope.suffix())
 	}
 	if t.name != "" {
 		cands = append(cands, t.name+t.scope.suffix())
 	}
 	return cands
+}
+
+// companionCollisionLines returns the fail-loud error lines for targets
+// whose distinct flatpak app IDs normalize to the same companion package
+// name. The full-DNS normalization is injective for every real-world ID
+// (the reverse-DNS domain is globally unique); only theoretical IDs collide
+// (case-only differences — bus names are case-sensitive, or '_'/'-'
+// element equivalence). When it happens both IDs are named; the targets
+// then count as missing (exit 1) until a curated exception lands in the
+// aports tree.
+func companionCollisionLines(targets []dbusService) []string {
+	owner := map[string]string{}
+	var out []string
+	for i := range targets {
+		app := flatpakAppID(targets[i].exec)
+		if app == "" {
+			continue
+		}
+		norm := flatpakCompanionPkg(app, targets[i].scope)
+		if prev, seen := owner[norm]; seen && prev != app {
+			out = append(out, fmt.Sprintf("[ERROR] companion name collision: %q and %q both derive %s", prev, app, norm))
+			continue
+		}
+		owner[norm] = app
+	}
+	return out
+}
+
+// reportCompanionCollisions prints the collision lines (see
+// companionCollisionLines) through the reporter.
+func reportCompanionCollisions(rep *reporter, targets []dbusService) {
+	for _, l := range companionCollisionLines(targets) {
+		rep.line("%s", l)
+	}
 }
 
 // ensurePackage resolves and installs the supervision package for a target.
