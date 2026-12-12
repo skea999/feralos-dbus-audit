@@ -80,6 +80,12 @@ const (
 	// at boot, before any user exists.
 	flatpakSessionServicesDir = "/var/lib/flatpak/exports/share/dbus-1/services"
 
+	// nix profile servicedirs (session scope): the root profile + every
+	// user's profile via the home symlink. Scanned LAST (the nix profile is
+	// the tail of XDG_DATA_DIRS — flatpak exports and the apk dirs win a
+	// dual-source bus name).
+	nixRootProfileServicesDir = "/nix/var/nix/profiles/profile/share/dbus-1/services"
+
 	// FeralOS override staging dirs (packaged files): consulted ONLY for the
 	// override-aware unit-existence check — an override aliases the bus name
 	// onto the unit it starts (never for discovery; discovery is the upstream
@@ -227,12 +233,23 @@ func main() {
 // auditActivationTargets scans both activation inventories and returns the
 // exit code (0 covered, 1 gap).
 func auditActivationTargets(rep *reporter) int {
-	session := scanTargets(scopeSession, sessionServicesDir, rep)
-	// the flatpak exports dir may not exist on base installs — skip silently
-	if _, err := os.Stat(flatpakSessionServicesDir); err == nil {
-		session = append(session, scanTargets(scopeSession, flatpakSessionServicesDir, rep)...)
-	}
+	// SCAN ORDER MIRRORS XDG_DATA_DIRS (flatpak exports, then the apk dirs,
+	// then nix): the dedupe is first-wins, so a dual-source bus name must
+	// resolve the companion of the class that WINS on the live bus —
+	// supervising the other twin would route the activation to the wrong
+	// binary. (0.1.5: the flatpak exports moved FIRST — before, apk was
+	// scanned ahead of them.)
+	session := scanTargets(scopeSession, flatpakSessionServicesDir, rep)
+	session = append(session, scanTargets(scopeSession, sessionServicesDir, rep)...)
 	system := scanTargets(scopeSystem, systemServicesDir, rep)
+
+	// the nix profile servicedirs, LAST in precedence (the nix profile is
+	// the tail of XDG_DATA_DIRS): the root profile + every user's profile.
+	// Each dir exists-or-skips — no /nix (or no user profiles) = zero
+	// targets, zero noise, no rules flag.
+	for _, dir := range nixSessionServiceDirs() {
+		session = append(session, scanTargets(scopeSession, dir, rep)...)
+	}
 
 	// The derived flatpak companion names must be unambiguous — fail loud
 	// before any resolution when two distinct app IDs normalize to the same
@@ -644,6 +661,35 @@ func unitExists(t *dbusService) bool {
 	return false
 }
 
+// nixSessionServiceDirs lists the EXISTING nix profile servicedirs: the root
+// profile + every user's profile (the home symlink tree). Exists-or-skip per
+// dir — no /nix (or no user profiles) = an empty list, zero noise, no rules
+// flag, no nix CLI.
+func nixSessionServiceDirs() []string {
+	var dirs []string
+	if _, err := os.Stat(nixRootProfileServicesDir); err == nil {
+		dirs = append(dirs, nixRootProfileServicesDir)
+	}
+	users, err := filepath.Glob("/home/*/.nix-profile/share/dbus-1/services")
+	if err == nil {
+		for _, d := range users {
+			if st, err := os.Stat(d); err == nil && st.IsDir() {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	return dirs
+}
+
+// isNixExec — a nix-sourced target: the vendor Exec lives in the store
+// (generation-pinned). The Exec-prefix check is the class marker (the scan
+// dir alone would need extra plumbing; the store prefix is exact for real
+// data — an apk never ships an activation file pointing into /nix).
+func isNixExec(exec string) bool {
+	fields := strings.Fields(exec)
+	return len(fields) > 0 && strings.HasPrefix(fields[0], "/nix/")
+}
+
 // candidateNames lists the supervision-package candidates for a target in
 // resolution order (R1b: the daemon's apk package first, then the bus name
 // which resolves provides= aliases). Flatpak-sourced targets (the Exec
@@ -653,11 +699,19 @@ func unitExists(t *dbusService) bool {
 // supervision unit — resolving to "flatpak-user-dinit" would apk-add a
 // package that ships no such unit and mask the real candidate (the v0.1.3
 // GAP lines "installed flatpak-user-dinit but unit still missing" were
-// exactly that).
+// exactly that). Nix-sourced targets (the Exec lives in the store — no apk
+// owns it, who-owns returns "" naturally) carry the bus-name candidate with
+// the -nix- infix FIRST: the per-app companion package declares VERSIONED
+// provides= of its bus names in the `<bus>-nix-user-dinit` form (the R1b
+// provides rule — the nix .service carries no app identity, so the bus name
+// is the only mechanical handle and provides= binds it to the per-app
+// package).
 func candidateNames(t *dbusService) []string {
 	var cands []string
 	if app := flatpakAppID(t.exec); app != "" {
 		cands = append(cands, flatpakCompanionPkg(app, t.scope))
+	} else if isNixExec(t.exec) {
+		cands = append(cands, t.name+"-nix"+t.scope.suffix())
 	} else if owner := packageOwner(t.execPath); owner != "" {
 		cands = append(cands, owner+t.scope.suffix())
 	}

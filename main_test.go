@@ -268,6 +268,41 @@ func TestCandidateNamesFlatpakFirst(t *testing.T) {
 	}
 }
 
+func TestCandidateNamesNix(t *testing.T) {
+	// A nix target: the store Exec carries no app identity — the candidate =
+	// the bus name with the -nix- infix (the per-app companion declares the
+	// VERSIONED provides= of its bus names in that form); who-owns returns ""
+	// for store paths naturally.
+	tgt := dbusService{
+		scope:    scopeSession,
+		name:     "org.gnome.Epiphany.SearchProvider",
+		exec:     "/nix/store/abc0123-def456/libexec/epiphany-search-provider",
+		execPath: "/nix/store/abc0123-def456/libexec/epiphany-search-provider",
+	}
+	got := candidateNames(&tgt)
+	if len(got) == 0 || got[0] != "org.gnome.Epiphany.SearchProvider-nix-user-dinit" {
+		t.Errorf("candidateNames(nix) = %v, first must be the -nix- bus-name candidate", got)
+	}
+	if got[len(got)-1] != "org.gnome.Epiphany.SearchProvider-user-dinit" {
+		t.Errorf("candidateNames(nix) = %v: the plain bus-name candidate must stay last", got)
+	}
+}
+
+func TestIsNixExec(t *testing.T) {
+	if !isNixExec("/nix/store/abc0123/bin/app --gapplication-service") {
+		t.Error("a store Exec must be nix-sourced")
+	}
+	for _, exec := range []string{
+		"/usr/bin/flatpak run --command=/app/bin/snapshot org.gnome.Snapshot",
+		"/usr/libexec/dconf-service",
+		"",
+	} {
+		if isNixExec(exec) {
+			t.Errorf("isNixExec(%q) = true, want false", exec)
+		}
+	}
+}
+
 func TestCompanionCollisionLines(t *testing.T) {
 	a := dbusService{scope: scopeSession, name: "org.example_site.Foo", exec: "/usr/bin/flatpak run --command=/app/bin/a org.example_site.Foo"}
 	b := dbusService{scope: scopeSession, name: "org.example-site.Foo", exec: "/usr/bin/flatpak run --command=/app/bin/b org.example-site.Foo"}
